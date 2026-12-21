@@ -168,3 +168,120 @@ def test_excitation_plot_has_waveform_spectrum_dft_bins_and_band(tmp_path, monke
     assert spectrum_axis.get_title() == "Waveform DFT magnitude"
     assert len(spectrum_axis.collections) == 1
     assert spectrum_axis.patches
+
+
+def _sample_excitation_inputs():
+    dt = 2e-12
+    times = np.arange(128) * dt
+    samples = np.exp(-(((times - 0.12e-9) / 0.04e-9) ** 2)) * np.cos(2 * np.pi * 7e9 * times)
+    return {
+        "samples": samples,
+        "dt": dt,
+        "dft_frequencies": np.linspace(6e9, 8e9, 5),
+        "band_start": 6e9,
+        "band_stop": 8e9,
+        "port_index": 1,
+        "waveform_id": "band_auto",
+        "spectral_threshold": 1e-3,
+    }
+
+
+@pytest.mark.parametrize("kind", ["excitation", "fields"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_eigenmode_plots_preserve_destination_and_clear_figure_on_failure(tmp_path, monkeypatch, kind, exists):
+    dest = tmp_path / f"{kind}.png"
+    sentinel = b"existing_eigenmode_plot"
+    if exists:
+        dest.write_bytes(sentinel)
+    captured = {}
+
+    def failing_savefig(self, fname, *args, **kwargs):
+        captured["figure"] = self
+        Path(fname).write_bytes(b"corrupted_partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Figure, "savefig", failing_savefig)
+
+    with pytest.raises(OSError, match="disk full"):
+        if kind == "excitation":
+            plot_eigenmode_excitation(**_sample_excitation_inputs(), output_path=dest)
+        else:
+            plot_eigenmode_port_fields(
+                solvers=(_full_vector_solver(45e9),),
+                frequencies=(45e9,),
+                mode_index=1,
+                port_index=1,
+                output_path=dest,
+            )
+
+    assert captured["figure"].axes == []
+    if exists:
+        assert dest.read_bytes() == sentinel
+    else:
+        assert not dest.exists()
+    assert not list(tmp_path.glob(f".{dest.name}.*"))
+
+
+@pytest.mark.parametrize("kind", ["excitation", "fields"])
+def test_eigenmode_plots_create_missing_parents_and_resolve_extensionless_and_uppercase(tmp_path, kind):
+    def _run(output_path):
+        if kind == "excitation":
+            return plot_eigenmode_excitation(**_sample_excitation_inputs(), output_path=output_path)
+        return plot_eigenmode_port_fields(
+            solvers=(_full_vector_solver(45e9),),
+            frequencies=(45e9,),
+            mode_index=1,
+            port_index=1,
+            output_path=output_path,
+        )
+
+    nested_extensionless = tmp_path / "nested" / "sub" / f"{kind}_plot"
+    returned = _run(nested_extensionless)
+    assert returned == nested_extensionless.with_name(f"{nested_extensionless.name}.png")
+    assert returned.is_file()
+    assert returned.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+    upper = tmp_path / "upper_dir" / f"{kind.upper()}.PNG"
+    upper_returned = _run(str(upper))
+    assert upper_returned == upper
+    assert upper.name == f"{kind.upper()}.PNG"
+    assert upper.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize("kind", ["excitation", "fields"])
+def test_eigenmode_plots_handle_symlink_outputs(tmp_path, kind):
+    target_noext = tmp_path / "resolved_dir" / f"{kind}_target"
+    link = tmp_path / f"{kind}_link.png"
+    try:
+        link.symlink_to(target_noext)
+    except OSError as error:
+        pytest.skip(f"Filesystem does not permit symlink: {error}")
+
+    if kind == "excitation":
+        returned = plot_eigenmode_excitation(**_sample_excitation_inputs(), output_path=link)
+    else:
+        returned = plot_eigenmode_port_fields(
+            solvers=(_full_vector_solver(45e9),),
+            frequencies=(45e9,),
+            mode_index=1,
+            port_index=1,
+            output_path=link,
+        )
+
+    assert returned == link
+    assert link.is_symlink()
+    assert target_noext.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.parametrize("bad_path", ["", "   "])
+def test_eigenmode_plots_reject_empty_output_path(bad_path):
+    with pytest.raises(ValueError, match="cannot be empty"):
+        plot_eigenmode_excitation(**_sample_excitation_inputs(), output_path=bad_path)
+    with pytest.raises(ValueError, match="cannot be empty"):
+        plot_eigenmode_port_fields(
+            solvers=(_full_vector_solver(45e9),),
+            frequencies=(45e9,),
+            mode_index=1,
+            port_index=1,
+            output_path=bad_path,
+        )

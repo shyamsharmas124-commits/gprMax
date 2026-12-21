@@ -18,13 +18,34 @@
 """Headless plotting helpers for eigenmode-port diagnostics."""
 
 import math
+from pathlib import Path
 
+import matplotlib
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from gprMax.fdfd_eigenmode_solver.fdfd_1d_mode_solver import FDFD_1D_mode_solver
 from gprMax.fdfd_eigenmode_solver.fdfd_2d_mode_solver import FDFD_2D_mode_solver
+from gprMax.toolboxes.Utilities.output_paths import atomic_output_path
+
+
+def _resolve_plot_destination(output_path: str | Path) -> tuple[Path, str]:
+    """Validate and normalise an output plot path and its image format."""
+    if output_path is None or not str(output_path).strip() or output_path == Path(""):
+        raise ValueError("Output plot path cannot be empty.")
+    raw = Path(output_path)
+    suffix = raw.suffix.lstrip(".")
+    plot_format = (suffix or matplotlib.rcParams["savefig.format"]).lower()
+    destination = raw if suffix else raw.with_name(f"{raw.name}.{plot_format}")
+    return destination, plot_format
+
+
+def _save_figure(fig: Figure, destination: Path, plot_format: str) -> None:
+    """Create missing parents (including symlink targets) and save atomically."""
+    destination.resolve().parent.mkdir(parents=True, exist_ok=True)
+    with atomic_output_path(destination) as temporary:
+        fig.savefig(temporary, dpi=200, format=plot_format)
 
 
 def _frequency_label(frequency):
@@ -125,6 +146,7 @@ def plot_eigenmode_excitation(
         raise ValueError("Eigenmode waveform plotting requires finite samples.")
     if dft_frequencies.ndim != 1 or dft_frequencies.size < 1:
         raise ValueError("Eigenmode waveform plotting requires at least one DFT frequency.")
+    destination, plot_format = _resolve_plot_destination(output_path)
 
     dt = float(dt)
     padded_count = 1 << int(np.ceil(np.log2(max(2, 2 * samples.size))))
@@ -146,87 +168,91 @@ def plot_eigenmode_excitation(
 
     fig = Figure(figsize=(13, 4.8), constrained_layout=True)
     FigureCanvasAgg(fig)
-    time_axis, spectrum_axis = fig.subplots(1, 2)
-    fig.suptitle(f"Eigenmode excitation on Port {port_index}: {waveform_id}")
+    try:
+        time_axis, spectrum_axis = fig.subplots(1, 2)
+        fig.suptitle(f"Eigenmode excitation on Port {port_index}: {waveform_id}")
 
-    times = np.arange(samples.size, dtype=np.float64) * dt
-    time_scale, time_unit = _axis_scale(
-        float(times[-1]),
-        ((1.0, "s"), (1e-3, "ms"), (1e-6, "us"), (1e-9, "ns"), (1e-12, "ps")),
-    )
-    time_axis.plot(times / time_scale, samples, color="tab:blue", linewidth=1.1)
-    time_axis.set_title("Injected sampled waveform")
-    time_axis.set_xlabel(f"simulation time ({time_unit})")
-    time_axis.set_ylabel("amplitude")
-    time_axis.grid(True, alpha=0.25)
-
-    frequency_scale, frequency_unit = _axis_scale(
-        max(float(band_stop), float(np.max(dft_frequencies))),
-        ((1e12, "THz"), (1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz"), (1.0, "Hz")),
-    )
-    scaled_spectrum_frequency = spectrum_frequencies / frequency_scale
-    spectrum_axis.plot(
-        scaled_spectrum_frequency,
-        spectrum_db,
-        color="tab:blue",
-        linewidth=1.2,
-        label="zero-padded sampled spectrum",
-    )
-    spectrum_axis.scatter(
-        dft_frequencies / frequency_scale,
-        source_db,
-        s=18,
-        color="tab:red",
-        edgecolors="white",
-        linewidths=0.35,
-        zorder=3,
-        label="source DFT bins",
-    )
-
-    if band_stop > band_start:
-        spectrum_axis.axvspan(
-            band_start / frequency_scale,
-            band_stop / frequency_scale,
-            color="tab:green",
-            alpha=0.14,
-            label="port band",
+        times = np.arange(samples.size, dtype=np.float64) * dt
+        time_scale, time_unit = _axis_scale(
+            float(times[-1]),
+            ((1.0, "s"), (1e-3, "ms"), (1e-6, "us"), (1e-9, "ns"), (1e-12, "ps")),
         )
-        spectrum_axis.axvline(band_start / frequency_scale, color="tab:green", linewidth=0.9)
-        spectrum_axis.axvline(band_stop / frequency_scale, color="tab:green", linewidth=0.9)
-    else:
-        spectrum_axis.axvline(
-            band_start / frequency_scale,
-            color="tab:green",
+        time_axis.plot(times / time_scale, samples, color="tab:blue", linewidth=1.1)
+        time_axis.set_title("Injected sampled waveform")
+        time_axis.set_xlabel(f"simulation time ({time_unit})")
+        time_axis.set_ylabel("amplitude")
+        time_axis.grid(True, alpha=0.25)
+
+        frequency_scale, frequency_unit = _axis_scale(
+            max(float(band_stop), float(np.max(dft_frequencies))),
+            ((1e12, "THz"), (1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz"), (1.0, "Hz")),
+        )
+        scaled_spectrum_frequency = spectrum_frequencies / frequency_scale
+        spectrum_axis.plot(
+            scaled_spectrum_frequency,
+            spectrum_db,
+            color="tab:blue",
             linewidth=1.2,
-            label="port frequency",
+            label="zero-padded sampled spectrum",
+        )
+        spectrum_axis.scatter(
+            dft_frequencies / frequency_scale,
+            source_db,
+            s=18,
+            color="tab:red",
+            edgecolors="white",
+            linewidths=0.35,
+            zorder=3,
+            label="source DFT bins",
         )
 
-    significant = spectrum_magnitude >= max(float(spectral_threshold), 1e-6) * peak
-    significant_indices = np.flatnonzero(significant)
-    if significant_indices.size:
-        visible_low = min(float(band_start), float(spectrum_frequencies[significant_indices[0]]))
-        visible_high = max(float(band_stop), float(spectrum_frequencies[significant_indices[-1]]))
-    else:
-        visible_low = float(band_start)
-        visible_high = float(band_stop)
-    visible_span = max(
-        visible_high - visible_low,
-        0.2 * max(abs(visible_high), abs(visible_low), spectrum_frequencies[1]),
-    )
-    margin = 0.08 * visible_span
-    spectrum_axis.set_xlim(
-        max(0.0, visible_low - margin) / frequency_scale,
-        min(float(spectrum_frequencies[-1]), visible_high + margin) / frequency_scale,
-    )
-    spectrum_axis.set_ylim(floor_db, 3.0)
-    spectrum_axis.set_title("Waveform DFT magnitude")
-    spectrum_axis.set_xlabel(f"frequency ({frequency_unit})")
-    spectrum_axis.set_ylabel("relative magnitude (dB)")
-    spectrum_axis.grid(True, alpha=0.25)
-    spectrum_axis.legend(fontsize=8, loc="best")
+        if band_stop > band_start:
+            spectrum_axis.axvspan(
+                band_start / frequency_scale,
+                band_stop / frequency_scale,
+                color="tab:green",
+                alpha=0.14,
+                label="port band",
+            )
+            spectrum_axis.axvline(band_start / frequency_scale, color="tab:green", linewidth=0.9)
+            spectrum_axis.axvline(band_stop / frequency_scale, color="tab:green", linewidth=0.9)
+        else:
+            spectrum_axis.axvline(
+                band_start / frequency_scale,
+                color="tab:green",
+                linewidth=1.2,
+                label="port frequency",
+            )
 
-    fig.savefig(output_path, dpi=200)
-    return output_path
+        significant = spectrum_magnitude >= max(float(spectral_threshold), 1e-6) * peak
+        significant_indices = np.flatnonzero(significant)
+        if significant_indices.size:
+            visible_low = min(float(band_start), float(spectrum_frequencies[significant_indices[0]]))
+            visible_high = max(float(band_stop), float(spectrum_frequencies[significant_indices[-1]]))
+        else:
+            visible_low = float(band_start)
+            visible_high = float(band_stop)
+        visible_span = max(
+            visible_high - visible_low,
+            0.2 * max(abs(visible_high), abs(visible_low), spectrum_frequencies[1]),
+        )
+        margin = 0.08 * visible_span
+        spectrum_axis.set_xlim(
+            max(0.0, visible_low - margin) / frequency_scale,
+            min(float(spectrum_frequencies[-1]), visible_high + margin) / frequency_scale,
+        )
+        spectrum_axis.set_ylim(floor_db, 3.0)
+        spectrum_axis.set_title("Waveform DFT magnitude")
+        spectrum_axis.set_xlabel(f"frequency ({frequency_unit})")
+        spectrum_axis.set_ylabel("relative magnitude (dB)")
+        spectrum_axis.grid(True, alpha=0.25)
+        spectrum_axis.legend(fontsize=8, loc="best")
+
+        _save_figure(fig, destination, plot_format)
+    except Exception:
+        fig.clear()
+        raise
+    return destination
 
 
 def _plot_2d_vector(ax, solver, u_field, v_field, phase, field_label):
@@ -356,6 +382,7 @@ def plot_eigenmode_port_fields(
     mode = int(mode_index) - 1
     if mode < 0 or any(mode >= solver.num_modes for solver in solvers):
         raise ValueError(f"Mode index {mode_index} is outside the solved range.")
+    destination, plot_format = _resolve_plot_destination(output_path)
 
     tracked = tracking_diagnostics is not None
     extra_rows = 1 if tracked else 0
@@ -364,145 +391,149 @@ def plot_eigenmode_port_fields(
         constrained_layout=True,
     )
     FigureCanvasAgg(fig)
-    axes = fig.subplots(len(solvers) + extra_rows, 2, squeeze=False)
-    direction = getattr(solvers[0], "mode_polarizations", {}).get(mode_index)
-    label = "" if direction is None else f", E direction {tuple(direction)}"
-    fig.suptitle(f"Port {port_index}, Mode {mode_index}{label}: tangential modal vector fields")
+    try:
+        axes = fig.subplots(len(solvers) + extra_rows, 2, squeeze=False)
+        direction = getattr(solvers[0], "mode_polarizations", {}).get(mode_index)
+        label = "" if direction is None else f", E direction {tuple(direction)}"
+        fig.suptitle(f"Port {port_index}, Mode {mode_index}{label}: tangential modal vector fields")
 
-    if tracked:
-        dispersion_solvers = tuple(dispersion_solvers or solvers)
-        dispersion_frequencies = np.asarray(
-            frequencies if dispersion_frequencies is None else dispersion_frequencies,
-            dtype=float,
-        )
-        plotted_modes = tuple(tracked_mode_indices or (mode_index,))
-        suspect = {
-            (int(record["mode"]), float(record["frequency"]))
-            for record in quality_diagnostics
-            if record.get("numerical_valid", True)
-            and record.get("confinement") != "bound"
-        }
-        invalid = {
-            (int(record["mode"]), float(record["frequency"]))
-            for record in quality_diagnostics
-            if not record.get("numerical_valid", True)
-        }
-        for mode_position, tracked_mode in enumerate(plotted_modes):
-            values = np.asarray(
-                [solver.complex_neff[tracked_mode - 1] for solver in dispersion_solvers]
+        if tracked:
+            dispersion_solvers = tuple(dispersion_solvers or solvers)
+            dispersion_frequencies = np.asarray(
+                frequencies if dispersion_frequencies is None else dispersion_frequencies,
+                dtype=float,
             )
-            width = 2.5 if tracked_mode == mode_index else 1.2
-            alpha = 1.0 if tracked_mode == mode_index else 0.65
-            line = axes[0, 0].plot(
-                dispersion_frequencies,
-                np.real(values),
-                marker="o",
-                linewidth=width,
-                alpha=alpha,
-                label=f"Mode {tracked_mode}",
-            )[0]
-            axes[0, 1].plot(
-                dispersion_frequencies,
-                -np.imag(values),
-                marker="o",
-                linewidth=width,
-                alpha=alpha,
-                color=line.get_color(),
-                label=f"Mode {tracked_mode}",
-            )
-            flagged = np.asarray(
-                [
-                    (tracked_mode, float(frequency)) in suspect
-                    for frequency in dispersion_frequencies
-                ],
-                dtype=bool,
-            )
-            if np.any(flagged):
-                axes[0, 0].scatter(
-                    dispersion_frequencies[flagged],
-                    np.real(values)[flagged],
-                    marker="x",
-                    s=70,
-                    linewidths=2,
-                    color="red",
-                    zorder=5,
-                    label="retained warning" if mode_position == 0 else None,
+            plotted_modes = tuple(tracked_mode_indices or (mode_index,))
+            suspect = {
+                (int(record["mode"]), float(record["frequency"]))
+                for record in quality_diagnostics
+                if record.get("numerical_valid", True)
+                and record.get("confinement") != "bound"
+            }
+            invalid = {
+                (int(record["mode"]), float(record["frequency"]))
+                for record in quality_diagnostics
+                if not record.get("numerical_valid", True)
+            }
+            for mode_position, tracked_mode in enumerate(plotted_modes):
+                values = np.asarray(
+                    [solver.complex_neff[tracked_mode - 1] for solver in dispersion_solvers]
                 )
-                axes[0, 1].scatter(
-                    dispersion_frequencies[flagged],
-                    -np.imag(values)[flagged],
-                    marker="x",
-                    s=70,
-                    linewidths=2,
-                    color="red",
-                    zorder=5,
+                width = 2.5 if tracked_mode == mode_index else 1.2
+                alpha = 1.0 if tracked_mode == mode_index else 0.65
+                line = axes[0, 0].plot(
+                    dispersion_frequencies,
+                    np.real(values),
+                    marker="o",
+                    linewidth=width,
+                    alpha=alpha,
+                    label=f"Mode {tracked_mode}",
+                )[0]
+                axes[0, 1].plot(
+                    dispersion_frequencies,
+                    -np.imag(values),
+                    marker="o",
+                    linewidth=width,
+                    alpha=alpha,
+                    color=line.get_color(),
+                    label=f"Mode {tracked_mode}",
                 )
-            rejected = np.asarray(
-                [
-                    (tracked_mode, float(frequency)) in invalid
-                    for frequency in dispersion_frequencies
-                ],
-                dtype=bool,
-            )
-            if np.any(rejected):
-                axes[0, 0].scatter(
-                    dispersion_frequencies[rejected],
-                    np.real(values)[rejected],
-                    marker="X",
-                    s=75,
-                    color="black",
-                    zorder=6,
-                    label="numerically invalid" if mode_position == 0 else None,
+                flagged = np.asarray(
+                    [
+                        (tracked_mode, float(frequency)) in suspect
+                        for frequency in dispersion_frequencies
+                    ],
+                    dtype=bool,
                 )
-                axes[0, 1].scatter(
-                    dispersion_frequencies[rejected],
-                    -np.imag(values)[rejected],
-                    marker="X",
-                    s=75,
-                    color="black",
-                    zorder=6,
+                if np.any(flagged):
+                    axes[0, 0].scatter(
+                        dispersion_frequencies[flagged],
+                        np.real(values)[flagged],
+                        marker="x",
+                        s=70,
+                        linewidths=2,
+                        color="red",
+                        zorder=5,
+                        label="retained warning" if mode_position == 0 else None,
+                    )
+                    axes[0, 1].scatter(
+                        dispersion_frequencies[flagged],
+                        -np.imag(values)[flagged],
+                        marker="x",
+                        s=70,
+                        linewidths=2,
+                        color="red",
+                        zorder=5,
+                    )
+                rejected = np.asarray(
+                    [
+                        (tracked_mode, float(frequency)) in invalid
+                        for frequency in dispersion_frequencies
+                    ],
+                    dtype=bool,
                 )
-        axes[0, 0].set_title("Tracked dispersion: phase index")
-        axes[0, 1].set_title("Tracked dispersion: attenuation index")
-        axes[0, 0].set_ylabel("Re($n_{eff}$)")
-        axes[0, 1].set_ylabel("-Im($n_{eff}$)")
-        for axis in axes[0]:
-            axis.set_xlabel("Frequency (Hz)")
-            axis.grid(True, alpha=0.25)
-            axis.legend(loc="best")
+                if np.any(rejected):
+                    axes[0, 0].scatter(
+                        dispersion_frequencies[rejected],
+                        np.real(values)[rejected],
+                        marker="X",
+                        s=75,
+                        color="black",
+                        zorder=6,
+                        label="numerically invalid" if mode_position == 0 else None,
+                    )
+                    axes[0, 1].scatter(
+                        dispersion_frequencies[rejected],
+                        -np.imag(values)[rejected],
+                        marker="X",
+                        s=75,
+                        color="black",
+                        zorder=6,
+                    )
+            axes[0, 0].set_title("Tracked dispersion: phase index")
+            axes[0, 1].set_title("Tracked dispersion: attenuation index")
+            axes[0, 0].set_ylabel("Re($n_{eff}$)")
+            axes[0, 1].set_ylabel("-Im($n_{eff}$)")
+            for axis in axes[0]:
+                axis.set_xlabel("Frequency (Hz)")
+                axis.grid(True, alpha=0.25)
+                axis.legend(loc="best")
 
-    for field_row, (solver, frequency) in enumerate(zip(solvers, frequencies)):
-        row = field_row + extra_rows
-        if isinstance(solver, FDFD_2D_mode_solver):
-            electric = (
-                solver._field_to_cells(solver.Eu[:, :, mode], "u"),
-                solver._field_to_cells(solver.Ev[:, :, mode], "v"),
-            )
-            magnetic = (
-                solver._field_to_cells(solver.Hu[:, :, mode], "hu"),
-                solver._field_to_cells(solver.Hv[:, :, mode], "hv"),
-            )
-            phase = _display_phase(electric, magnetic)
-            if direction is not None:
-                phase = 1.0 + 0.0j
-            _plot_2d_vector(
-                axes[row, 0], solver, solver.Eu[:, :, mode], solver.Ev[:, :, mode], phase, "E"
-            )
-            _plot_2d_vector(
-                axes[row, 1], solver, solver.Hu[:, :, mode], solver.Hv[:, :, mode], phase, "H"
-            )
-        elif isinstance(solver, FDFD_1D_mode_solver):
-            electric, magnetic = _one_dimensional_fields(solver, mode)
-            phase = _display_phase((electric[0],), (magnetic[0],))
-            _plot_1d_vector(axes[row, 0], *electric, phase, "E")
-            _plot_1d_vector(axes[row, 1], *magnetic, phase, "H")
-        else:
-            raise TypeError(f"Unsupported eigenmode solver type {type(solver).__name__}.")
+        for field_row, (solver, frequency) in enumerate(zip(solvers, frequencies)):
+            row = field_row + extra_rows
+            if isinstance(solver, FDFD_2D_mode_solver):
+                electric = (
+                    solver._field_to_cells(solver.Eu[:, :, mode], "u"),
+                    solver._field_to_cells(solver.Ev[:, :, mode], "v"),
+                )
+                magnetic = (
+                    solver._field_to_cells(solver.Hu[:, :, mode], "hu"),
+                    solver._field_to_cells(solver.Hv[:, :, mode], "hv"),
+                )
+                phase = _display_phase(electric, magnetic)
+                if direction is not None:
+                    phase = 1.0 + 0.0j
+                _plot_2d_vector(
+                    axes[row, 0], solver, solver.Eu[:, :, mode], solver.Ev[:, :, mode], phase, "E"
+                )
+                _plot_2d_vector(
+                    axes[row, 1], solver, solver.Hu[:, :, mode], solver.Hv[:, :, mode], phase, "H"
+                )
+            elif isinstance(solver, FDFD_1D_mode_solver):
+                electric, magnetic = _one_dimensional_fields(solver, mode)
+                phase = _display_phase((electric[0],), (magnetic[0],))
+                _plot_1d_vector(axes[row, 0], *electric, phase, "E")
+                _plot_1d_vector(axes[row, 1], *magnetic, phase, "H")
+            else:
+                raise TypeError(f"Unsupported eigenmode solver type {type(solver).__name__}.")
 
-        anchor = _frequency_label(frequency)
-        neff = _complex_label(solver.complex_neff[mode])
-        axes[row, 0].set_title(f"Tangential E vector | {anchor} | n_eff={neff}")
-        axes[row, 1].set_title(f"Tangential H vector | {anchor} | n_eff={neff}")
+            anchor = _frequency_label(frequency)
+            neff = _complex_label(solver.complex_neff[mode])
+            axes[row, 0].set_title(f"Tangential E vector | {anchor} | n_eff={neff}")
+            axes[row, 1].set_title(f"Tangential H vector | {anchor} | n_eff={neff}")
 
-    fig.savefig(output_path, dpi=200)
-    return output_path
+        _save_figure(fig, destination, plot_format)
+    except Exception:
+        fig.clear()
+        raise
+    return destination
